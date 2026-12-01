@@ -1,121 +1,116 @@
-# instagram-mcp
+# Instagram MCP — browser-session variant
 
-A **streamable-HTTP MCP server** (endpoint `/mcp`, port 8000) that gives any
-MCP-compatible AI agent **full control over an Instagram account** — post
-photos/albums/reels, stories, DMs, comments, likes, follows, search, highlights,
-profile edits, and more (**68+ tools**).
+A streamable-HTTP MCP server that gives any MCP-compatible AI agent control of
+an Instagram account by driving **instagram.com in a real browser** (Patchright,
+a stealth fork of Playwright) — no private API, no `instagrapi`.
 
-Built on [`instagrapi`](https://github.com/subzeroid/instagrapi) (curl_cffi
-anti-detection) and the official
-[Model Context Protocol Python SDK](https://github.com/modelcontextprotocol/python-sdk).
+## Why a browser
 
-Owner: Aidan Cohen.
+The private-API route is dead. Instagram rejects every app version `instagrapi`
+ships with a **pre-credential `needs_upgrade` gate** (instagrapi issue #2881):
+even a correct password fails before it is ever checked. A real browser does not
+hit that gate. Patchright additionally strips the `--enable-automation` flag and
+mitigates `navigator.webdriver`, which vanilla Playwright leaves exposed and
+Instagram's fingerprinting detects.
 
----
+## What it provides
 
-## What it does
-
-| Area | Tools (examples) |
-|------|------------------|
-| Auth | `instagram_login_with_credentials`, `instagram_login_with_sessionid`, `instagram_complete_2fa`, `instagram_complete_challenge`, `instagram_get_login_status`, `instagram_logout` |
-| Posts | `instagram_post_photo`, `instagram_post_album`, `instagram_edit_caption`, `instagram_disable_comments`, `instagram_archive_media`, `instagram_pin_media` |
-| Stories / Reels | `instagram_upload_story_photo`, `instagram_upload_story_video`, `instagram_upload_reel`, `instagram_upload_video` |
-| Engagement | `instagram_like_media`, `instagram_unlike_media`, `instagram_comment`, `instagram_delete_comment`, `instagram_follow`, `instagram_unfollow` |
-| DMs | `instagram_send_direct_message`, `instagram_get_direct_threads`, `instagram_get_direct_messages` |
-| Discovery | `instagram_search_users`, `instagram_search_hashtags`, `instagram_get_profile`, `instagram_get_user_media`, `instagram_get_hashtag_media` |
-
-Ask the server for `tools/list` to see the full surface.
+- **MCP tools** (streamable-HTTP, `:8000/mcp`):
+  - `instagram_login` — sign in with `IG_USERNAME`/`IG_PASSWORD`; returns
+    `logged_in`, `needs_code` (2FA/challenge), or `error`.
+  - `instagram_submit_code` — submit the 2FA/challenge verification code.
+  - `instagram_get_login_status` — live check of the browser session.
+  - `instagram_open_page` — navigate + screenshot (proof the site loads).
+  - `instagram_get_profile` — public profile metadata (follower/following/posts).
+  - `instagram_search_users` — user search via the typeahead endpoint.
+- **Persistent browser profile** — cookies, local storage and `sessionid` live
+  on a PVC (`instagram-mcp-data`, mounted at `/data/profile`), so a login
+  survives pod restarts.
+- **noVNC login viewer** — `:6080` (NodePort `31080`) shows the browser so the
+  operator can log in or enter a 2FA/challenge code by hand.
+- **Full logging** — `app.log`, `errors.log`, `access.log` in
+  `/var/log/instagram-mcp`, tailed by a sidecar (`kubectl logs -c logs`). Every
+  `except` logs; no silent `except: pass` on any network/IO path.
 
 ## Architecture
 
-- **Transport:** streamable-HTTP MCP, stateless (`stateless_http=True`), served
-  at `http://<host>:8000/mcp`. A `/healthz` GET returns `{"ok": true, ...}`.
-- **Logging:** every `except` in the codebase logs (level + message + traceback)
-  to a log file **and** stdout — there are no silent `except: pass` paths.
-  Logs are written to `/var/log/instagram-mcp/{app,errors,access}.log` and a
-  sidecar container tails them, so `kubectl logs <pod> -c logs` streams live
-  output.
-- **Credentials:** read only from the environment `IG_USERNAME` / `IG_PASSWORD`
-  (injected from a Kubernetes Secret). Never hardcoded, never committed.
-- **Session persistence:** the instagrapi session file lives on a PVC mounted at
-  `/data/instagram_session.json`, so a login survives pod restarts.
-- **Safe startup:** login (from env creds, if present) runs in a background
-  thread. A login failure / 2FA / challenge never stops the MCP endpoint from
-  serving — the failure is logged and the server stays up.
-
-## Run it (Docker)
-
-```bash
-docker build -t instagram-mcp:latest .
-docker run --rm -p 8000:8000 \
-  -e IG_USERNAME=your_handle \
-  -e IG_PASSWORD=your_password \
-  instagram-mcp:latest
+```
+        ┌─────────────────────────────────────────────┐
+        │  pod: instagram-mcp                         │
+        │                                             │
+        │  Xvfb :99 ── openbox ── Chromium (Patchright)│
+        │     │            └─ profile -> /data (PVC)   │
+        │     └─ x11vnc :5900 ── websockify :6080     │
+        │                          (noVNC viewer)      │
+        │                                             │
+        │  python -m instagram_browser  (:8000 /mcp)   │
+        │  + logs sidecar (alpine, tails *.log)        │
+        └─────────────────────────────────────────────┘
 ```
 
-Then hit `http://localhost:8000/mcp` with an MCP client, or check
-`http://localhost:8000/healthz`.
+## Build & deploy
 
-## Deploy on Kubernetes (k3s)
+Build on the same arch as the target node (this fleet is **arm64** on
+lima-ubuntu), import into k3s containerd, then apply:
 
-The manifest (`deploy.yaml`) creates, in the `default` namespace:
-
-1. A `Secret` (`instagram-mcp-secret`) — **placeholder, empty values**; create
-   the real one out-of-band:
-   ```bash
-   kubectl create secret generic instagram-mcp-secret \
-     --from-literal=IG_USERNAME=<handle> --from-literal=IG_PASSWORD=<password>
-   ```
-2. A `PVC` (`instagram-mcp-session`) for session persistence.
-3. A `Deployment` (`instagram-mcp`) — main container + logging sidecar, sharing
-   an `emptyDir` at `/var/log/instagram-mcp`.
-4. A `ClusterIP` `Service` (`instagram-mcp`) mapping `8000 -> 8000`.
-
-Build + import + apply (the image is local, not pushed to a registry):
-
-```bash
+```sh
 docker build -t instagram-mcp:latest .
-docker save instagram-mcp:latest | sudo k3s ctr images import -
-sudo k3s ctr images label docker.io/library/instagram-mcp:latest io.cri-containerd.pinned=pinned
-
-kubectl create secret generic instagram-mcp-secret \
-  --from-literal=IG_USERNAME=<handle> --from-literal=IG_PASSWORD=<password>
+# import into containerd (k3s uses imagePullPolicy: Never)
+docker save instagram-mcp:latest | \
+  sudo k3s ctr images import -   # or: ctr -n k8s.io images import -
 
 kubectl apply -f deploy.yaml
-kubectl rollout status deploy/instagram-mcp --timeout=120s
 ```
 
-> The image is **arm64**. The pod is pinned to `kubernetes.io/arch: arm64`; the
-> liqo virtual nodes are amd64, so build on an arm64 node (the lima-ubuntu
-> control-plane in this fleet).
+Create the credentials Secret first (never committed):
 
-### Verify
+```sh
+kubectl create secret generic instagram-mcp-secret \
+  --from-literal=IG_USERNAME=<handle> \
+  --from-literal=IG_PASSWORD=<password>
+```
 
-```bash
+## Verify
+
+```sh
 kubectl get pods,svc
-kubectl logs deploy/instagram-mcp -c instagram-mcp   # main container stdout
-kubectl logs deploy/instagram-mcp -c logs            # live tail of app/errors/access logs
+kubectl logs deploy/instagram-mcp -c logs
+curl -s http://localhost:8000/healthz           # after port-forward
 ```
 
-Run the smoke test (from any host that can reach the cluster, via port-forward):
+A live MCP initialize handshake:
 
-```bash
-kubectl port-forward svc/instagram-mcp 8000:8000 &
-python3 smoke.py http://127.0.0.1:8000/mcp
+```sh
+curl -s http://<svc>:8000/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
 ```
 
-`smoke.py` performs a real MCP `initialize` → `notifications/initialized` →
-`tools/list` handshake over streamable HTTP.
+## Logging in / 2FA
 
-## Rebuild from scratch (what a cold clone does)
+1. `instagram_login` (or the pod's startup navigation) opens the Instagram
+   login page. If Instagram asks for a code, the tool returns `needs_code`.
+2. Get the code from the operator's authenticator/SMS.
+3. `instagram_submit_code "<code>"` — or open `http://<node>:31080/vnc.html`
+   and enter it by hand in the browser.
 
-```bash
-git clone https://github.com/salmonhealer772/instagram-mcp.git
-cd instagram-mcp
-# (the steps under "Deploy on Kubernetes" above)
-```
+## Persistence
 
-## License
+The Chromium profile (including the `sessionid` cookie) is stored under
+`/data/profile` on the `instagram-mcp-data` PVC. Restart the pod and the session
+is restored automatically — no re-login.
 
-MIT — see [LICENSE](LICENSE). Forked from
-[official-Arvind/instagram-mcp](https://github.com/official-Arvind/instagram-mcp).
+## Notes / limitations
+
+- Instagram's DOM selectors change frequently; the login/2FA selectors here are
+  the current web flow and may need patching as the UI changes.
+- Browser automation of a personal account is against Instagram's ToS; use a
+  scratch account and conservative pacing.
+
+## Runtime base
+
+`FROM stickerdaniel/linkedin-mcp-server:4.31.0` — the fleet's proven Patchright
+runtime (Chromium arm64, Xvfb + openbox + x11vnc + websockify + noVNC, Python
+3.13 venv with `fastmcp 4.2.0` and `patchright 1.64.4`). Only the Instagram MCP
+package and supervisor entrypoint are overlaid.

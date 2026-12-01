@@ -1,19 +1,17 @@
-# Instagram MCP — streamable-HTTP MCP server (path /mcp, port 8000) that gives
-# any MCP-compatible AI agent full control over an Instagram account.
+# Instagram MCP — browser-session variant.
 #
-# Everything is in the `default` namespace so the standard verification commands
-# (`kubectl get pods,svc`, `kubectl logs deploy/instagram-mcp -c logs`) work as-is.
+# A Patchright (stealth-Playwright) browser drives instagram.com with a
+# persistent profile, exposed as a streamable-HTTP MCP server on :8000 (/mcp)
+# plus a noVNC login viewer on :6080 for the operator to log in / enter codes.
 #
-# Credentials are NOT in this file. Create them out-of-band from a Secret:
+# Everything lives in the `default` namespace so the standard verification
+# commands (`kubectl get pods,svc`, `kubectl logs deploy/instagram-mcp -c logs`)
+# work as-is. The image is built locally and imported into k3s containerd
+# (imagePullPolicy: Never). It is arm64, so the pod is pinned to the arm64 node.
+#
+# Credentials are NOT in this file. Create them from a Secret:
 #   kubectl create secret generic instagram-mcp-secret \
 #     --from-literal=IG_USERNAME=<handle> --from-literal=IG_PASSWORD=<password>
-# (The Secret manifest below is a placeholder with empty values; apply the real
-#  Secret before or after — envFrom picks up whatever is present.)
-#
-# The main image is built locally and imported into k3s containerd (imagePullPolicy:
-# Never), so it never hits a registry. See README.md for the exact build/import steps.
-# The image is arm64, so the pod is pinned to the arm64 node (kubernetes.io/arch:
-# arm64); the liqo virtual nodes (fabean/rabbit) are amd64.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -24,16 +22,18 @@ stringData:
   IG_USERNAME: ""
   IG_PASSWORD: ""
 ---
+# Persistent Chromium profile (cookies, local storage, sessionid). 1Gi is
+# enough for a Chromium profile + screenshots. Survives pod restarts.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: instagram-mcp-session
+  name: instagram-mcp-data
   labels: {app: instagram-mcp}
 spec:
   accessModes: [ReadWriteOnce]
   resources:
     requests:
-      storage: 100Mi
+      storage: 1Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -44,6 +44,8 @@ spec:
   replicas: 1
   selector:
     matchLabels: {app: instagram-mcp}
+  strategy:
+    type: Recreate
   template:
     metadata:
       labels: {app: instagram-mcp}
@@ -51,39 +53,45 @@ spec:
       nodeSelector:
         kubernetes.io/arch: arm64
       securityContext:
-        fsGroup: 65534
+        fsGroup: 1000
       containers:
         - name: instagram-mcp
           image: instagram-mcp:latest
           imagePullPolicy: Never
-          ports:
-            - {name: mcp, containerPort: 8000}
           envFrom:
             - secretRef: {name: instagram-mcp-secret}
           env:
             - {name: PORT, value: "8000"}
             - {name: HOST, value: "0.0.0.0"}
-            - {name: INSTAGRAM_SESSION_PATH, value: /data/instagram_session.json}
+            - {name: HEADLESS, value: "false"}
+            - {name: DISPLAY, value: ":99"}
+            - {name: INSTAGRAM_PROFILE_DIR, value: /data/profile}
             - {name: INSTAGRAM_MCP_LOG_DIR, value: /var/log/instagram-mcp}
+            - {name: PLAYWRIGHT_BROWSERS_PATH, value: /opt/patchright}
+          ports:
+            - {name: mcp, containerPort: 8000}
+            - {name: novnc, containerPort: 6080}
           securityContext:
             runAsNonRoot: true
-            runAsUser: 65534
+            runAsUser: 1000
+            runAsGroup: 1000
             allowPrivilegeEscalation: false
           volumeMounts:
             - {name: logs, mountPath: /var/log/instagram-mcp}
-            - {name: session, mountPath: /data}
+            - {name: data, mountPath: /data}
           resources:
-            requests: {cpu: 50m, memory: 128Mi}
-            limits: {memory: 512Mi}
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {memory: 3Gi}
           startupProbe:
-            httpGet: {path: /healthz, port: 8000}
+            tcpSocket: {port: 8000}
             periodSeconds: 3
-            failureThreshold: 30
+            failureThreshold: 60
           readinessProbe:
-            httpGet: {path: /healthz, port: 8000}
+            tcpSocket: {port: 8000}
             periodSeconds: 10
+            failureThreshold: 3
           livenessProbe:
-            httpGet: {path: /healthz, port: 8000}
+            tcpSocket: {port: 8000}
             periodSeconds: 20
             failureThreshold: 3
         # Logging sidecar: tails the shared log volume so `kubectl logs -c logs`
@@ -94,19 +102,20 @@ spec:
           command:
             - sh
             - -c
-            - tail -n 20 -F /var/log/instagram-mcp/app.log /var/log/instagram-mcp/errors.log /var/log/instagram-mcp/access.log
+            - tail -n 20 -F /var/log/instagram-mcp/app.log /var/log/instagram-mcp/errors.log /var/log/instagram-mcp/access.log 2>/dev/null || tail -f /dev/null
           securityContext:
             runAsNonRoot: true
-            runAsUser: 65534
+            runAsUser: 1000
+            runAsGroup: 1000
             allowPrivilegeEscalation: false
           volumeMounts:
             - {name: logs, mountPath: /var/log/instagram-mcp}
       volumes:
         - name: logs
           emptyDir: {}
-        - name: session
+        - name: data
           persistentVolumeClaim:
-            claimName: instagram-mcp-session
+            claimName: instagram-mcp-data
 ---
 apiVersion: v1
 kind: Service
@@ -118,3 +127,17 @@ spec:
   selector: {app: instagram-mcp}
   ports:
     - {name: mcp, port: 8000, targetPort: 8000}
+---
+# noVNC login viewer on a NodePort so the operator can reach it from outside
+# the cluster (e.g. via the Mac's SOCKS tunnel to the node) to log in / enter
+# a 2FA or challenge code. Open http://<node>:31080/vnc.html in a browser.
+apiVersion: v1
+kind: Service
+metadata:
+  name: instagram-mcp-novnc
+  labels: {app: instagram-mcp}
+spec:
+  type: NodePort
+  selector: {app: instagram-mcp}
+  ports:
+    - {name: novnc, port: 6080, targetPort: 6080, nodePort: 31080}

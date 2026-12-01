@@ -11,6 +11,12 @@ venv/
 *.session.json
 instagram_session.json
 /data/
+profile/
+
+# Browser artifacts (screenshots etc.)
+*.png
+*.jpg
+*.jpeg
 
 # Logs
 *.log
