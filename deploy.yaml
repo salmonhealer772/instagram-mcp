@@ -1,0 +1,120 @@
+# Instagram MCP — streamable-HTTP MCP server (path /mcp, port 8000) that gives
+# any MCP-compatible AI agent full control over an Instagram account.
+#
+# Everything is in the `default` namespace so the standard verification commands
+# (`kubectl get pods,svc`, `kubectl logs deploy/instagram-mcp -c logs`) work as-is.
+#
+# Credentials are NOT in this file. Create them out-of-band from a Secret:
+#   kubectl create secret generic instagram-mcp-secret \
+#     --from-literal=IG_USERNAME=<handle> --from-literal=IG_PASSWORD=<password>
+# (The Secret manifest below is a placeholder with empty values; apply the real
+#  Secret before or after — envFrom picks up whatever is present.)
+#
+# The main image is built locally and imported into k3s containerd (imagePullPolicy:
+# Never), so it never hits a registry. See README.md for the exact build/import steps.
+# The image is arm64, so the pod is pinned to the arm64 node (kubernetes.io/arch:
+# arm64); the liqo virtual nodes (fabean/rabbit) are amd64.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: instagram-mcp-secret
+  labels: {app: instagram-mcp}
+type: Opaque
+stringData:
+  IG_USERNAME: ""
+  IG_PASSWORD: ""
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: instagram-mcp-session
+  labels: {app: instagram-mcp}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 100Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: instagram-mcp
+  labels: {app: instagram-mcp}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: instagram-mcp}
+  template:
+    metadata:
+      labels: {app: instagram-mcp}
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      securityContext:
+        fsGroup: 65534
+      containers:
+        - name: instagram-mcp
+          image: instagram-mcp:latest
+          imagePullPolicy: Never
+          ports:
+            - {name: mcp, containerPort: 8000}
+          envFrom:
+            - secretRef: {name: instagram-mcp-secret}
+          env:
+            - {name: PORT, value: "8000"}
+            - {name: HOST, value: "0.0.0.0"}
+            - {name: INSTAGRAM_SESSION_PATH, value: /data/instagram_session.json}
+            - {name: INSTAGRAM_MCP_LOG_DIR, value: /var/log/instagram-mcp}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - {name: logs, mountPath: /var/log/instagram-mcp}
+            - {name: session, mountPath: /data}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          startupProbe:
+            httpGet: {path: /healthz, port: 8000}
+            periodSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8000}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8000}
+            periodSeconds: 20
+            failureThreshold: 3
+        # Logging sidecar: tails the shared log volume so `kubectl logs -c logs`
+        # streams app.log + errors.log + access.log live.
+        - name: logs
+          image: alpine:3.20
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - tail -n 20 -F /var/log/instagram-mcp/app.log /var/log/instagram-mcp/errors.log /var/log/instagram-mcp/access.log
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - {name: logs, mountPath: /var/log/instagram-mcp}
+      volumes:
+        - name: logs
+          emptyDir: {}
+        - name: session
+          persistentVolumeClaim:
+            claimName: instagram-mcp-session
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: instagram-mcp
+  labels: {app: instagram-mcp}
+spec:
+  type: ClusterIP
+  selector: {app: instagram-mcp}
+  ports:
+    - {name: mcp, port: 8000, targetPort: 8000}

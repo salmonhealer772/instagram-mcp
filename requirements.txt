@@ -1,0 +1,6 @@
+# Instagram MCP server — streamable-HTTP MCP on port 8000 (path /mcp).
+# mcp = official Model Context Protocol Python SDK (FastMCP + streamable-HTTP).
+# instagrapi[video] = Instagram API client (curl_cffi anti-detection) + video/reels deps.
+mcp==1.*
+instagrapi[video]==3.*
+requests>=2.31.0

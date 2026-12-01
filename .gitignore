@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Secrets / local state — NEVER commit credentials or sessions
+.env
+.env.*
+*.session.json
+instagram_session.json
+/data/
+
+# Logs
+*.log
+/var/log/
